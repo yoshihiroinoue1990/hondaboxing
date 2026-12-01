@@ -11,7 +11,7 @@
  *   --month   月（例: 5）
  *   --closed  休館日をカンマ区切りで指定。「日:理由」の形式（例: "8:定休日,22:定休日"）
  *   --next-closed 翌月初めの休館日を同じ形式で指定（例: "1:年末年始休業,2:年末年始休業"）
- *   --next-open 翌月初めの営業注記を同じ形式で指定（例: "5:通常営業"）
+ *   --next-open 翌月初めの営業注記を同じ形式で指定（例: "5:通常営業"）。翌月は最終週の土曜日まで表示
  *   --note    カレンダー下部に表示する注記。改行可（例: "年末年始休業：12/29(火)〜1/4(月)"）
  *   --hours   短縮営業日をカンマ区切りで指定。「日:営業時間」の形式（例: "3:15〜18時"）
  *   --open    通常営業などの注記をカンマ区切りで指定。「日:注記」の形式（例: "24:通常営業"）
@@ -90,6 +90,10 @@ function buildCalendarHTML(year, month, closedDays, hourEntries, openEntries, ho
   const nextMonth = new Date(year, month, 1);
   const nextClosedSet = new Set(nextClosed.map(entry => entry.day));
   const nextOpenMap = new Map(nextOpen.map(entry => [entry.day, entry.label]));
+  const lastNextDay = Math.max(0, ...nextClosedSet, ...nextOpenMap.keys());
+  const lastDisplayedNextDay = lastNextDay > 0
+    ? lastNextDay + 6 - new Date(year, month, lastNextDay).getDay()
+    : 0;
 
   let rows = '';
   let col = 0;
@@ -134,7 +138,7 @@ function buildCalendarHTML(year, month, closedDays, hourEntries, openEntries, ho
     }
   }
 
-  for (let d = 1; d <= Math.max(0, ...nextClosedSet, ...nextOpenMap.keys()); d++) {
+  for (let d = 1; d <= lastDisplayedNextDay; d++) {
     const dow = new Date(year, month, d).getDay();
     const openLabel = nextOpenMap.get(d);
     const classes = [
