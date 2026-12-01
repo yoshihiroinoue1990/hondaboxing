@@ -10,6 +10,9 @@
  *   --year    年（例: 2026）
  *   --month   月（例: 5）
  *   --closed  休館日をカンマ区切りで指定。「日:理由」の形式（例: "8:定休日,22:定休日"）
+ *   --next-closed 翌月初めの休館日を同じ形式で指定（例: "1:年末年始休業,2:年末年始休業"）
+ *   --next-open 翌月初めの営業注記を同じ形式で指定（例: "5:通常営業"）。翌月は最終週の土曜日まで表示
+ *   --note    カレンダー下部に表示する注記。改行可（例: "年末年始休業：12/29(火)〜1/4(月)"）
  *   --hours   短縮営業日をカンマ区切りで指定。「日:営業時間」の形式（例: "3:15〜18時"）
  *   --open    通常営業などの注記をカンマ区切りで指定。「日:注記」の形式（例: "24:通常営業"）
  *   --holidays 祝日の日付をカンマ区切りで指定（例: "21,22,23"）
@@ -49,6 +52,9 @@ function parseArgs() {
     });
 
   const closed = parseEntries(parsed.closed).map(({ day, label }) => ({ day, reason: label }));
+  const nextClosed = parseEntries(parsed['next-closed']);
+  const nextOpen = parseEntries(parsed['next-open']);
+  const note = parsed.note || '';
   const hours = parseEntries(parsed.hours);
   const open = parseEntries(parsed.open);
   const holidays = (parsed.holidays || '')
@@ -59,7 +65,7 @@ function parseArgs() {
   const mm = String(month).padStart(2, '0');
   const out = parsed.out || resolve(projectRoot, `img/kyukanbi_${year}${mm}.png`);
 
-  return { year, month, closed, hours, open, holidays, out };
+  return { year, month, closed, nextClosed, nextOpen, note, hours, open, holidays, out };
 }
 
 // ---------------------------------------------------------------------------
@@ -70,7 +76,7 @@ const MONTH_EN = [
   'July', 'August', 'September', 'October', 'November', 'December',
 ];
 
-function buildCalendarHTML(year, month, closedDays, hourEntries, openEntries, holidays) {
+function buildCalendarHTML(year, month, closedDays, hourEntries, openEntries, holidays, nextClosed, nextOpen, note) {
   const closedSet = new Set(closedDays.map(d => d.day));
   const hourMap = new Map(hourEntries.map(entry => [entry.day, entry.label]));
   const openMap = new Map(openEntries.map(entry => [entry.day, entry.label]));
@@ -81,6 +87,13 @@ function buildCalendarHTML(year, month, closedDays, hourEntries, openEntries, ho
 
   const firstDay = new Date(year, month - 1, 1).getDay(); // 0=Sun
   const daysInMonth = new Date(year, month, 0).getDate();
+  const nextMonth = new Date(year, month, 1);
+  const nextClosedSet = new Set(nextClosed.map(entry => entry.day));
+  const nextOpenMap = new Map(nextOpen.map(entry => [entry.day, entry.label]));
+  const lastNextDay = Math.max(0, ...nextClosedSet, ...nextOpenMap.keys());
+  const lastDisplayedNextDay = lastNextDay > 0
+    ? lastNextDay + 6 - new Date(year, month, lastNextDay).getDay()
+    : 0;
 
   let rows = '';
   let col = 0;
@@ -125,6 +138,29 @@ function buildCalendarHTML(year, month, closedDays, hourEntries, openEntries, ho
     }
   }
 
+  for (let d = 1; d <= lastDisplayedNextDay; d++) {
+    const dow = new Date(year, month, d).getDay();
+    const openLabel = nextOpenMap.get(d);
+    const classes = [
+      'next-month',
+      dow === 0 ? 'sun' : '',
+      dow === 6 ? 'sat' : '',
+      nextClosedSet.has(d) ? 'closed' : '',
+      openLabel ? 'special-open' : '',
+    ].filter(Boolean).join(' ');
+    const dayNote = nextClosedSet.has(d)
+      ? '<span class="rest-mark">休</span>'
+      : openLabel ? `<span class="open-mark">${openLabel}</span>` : '';
+    row += `<td class="${classes}">${nextMonth.getMonth() + 1}/${d}${dayNote}</td>`;
+    col++;
+    if (col === 7) {
+      row += '</tr>';
+      rows += row;
+      row = '<tr>';
+      col = 0;
+    }
+  }
+
   if (col > 0) {
     while (col < 7) {
       row += '<td class="empty"></td>';
@@ -133,6 +169,10 @@ function buildCalendarHTML(year, month, closedDays, hourEntries, openEntries, ho
     row += '</tr>';
     rows += row;
   }
+
+  const escapedNote = note.replace(/[&<>"']/g, char => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  }[char]));
 
   return `<!DOCTYPE html>
 <html lang="ja">
@@ -184,6 +224,7 @@ function buildCalendarHTML(year, month, closedDays, hourEntries, openEntries, ho
   tbody td.closed { background: #fdf5e6; }
   tbody td.short-hours { background: #eef6ff; }
   tbody td.special-open { background: #eef9f0; }
+  tbody td.next-month { font-size: 20px; }
   tbody td .rest-mark {
     display: block; font-size: 16px; font-weight: 700;
     color: #cc3333; margin-top: 2px; letter-spacing: 0.1em;
@@ -198,6 +239,11 @@ function buildCalendarHTML(year, month, closedDays, hourEntries, openEntries, ho
   .calendar-footer {
     text-align: right; margin-top: 10px;
     font-size: 13px; color: #777; padding-right: 4px;
+  }
+  .calendar-note {
+    margin-top: 16px; padding: 12px 8px; border-radius: 8px;
+    background: #eef6ff; color: #0048b0; white-space: pre-line;
+    text-align: center; font-size: 20px; font-weight: 700;
   }
 </style>
 </head>
@@ -219,6 +265,7 @@ function buildCalendarHTML(year, month, closedDays, hourEntries, openEntries, ho
         </thead>
         <tbody>${rows}</tbody>
       </table>
+      ${note ? `<p class="calendar-note">${escapedNote}</p>` : ''}
       <div class="calendar-footer">「休」は休館 ／ 時刻は営業時間</div>
     </div>
   </div>
@@ -230,14 +277,16 @@ function buildCalendarHTML(year, month, closedDays, hourEntries, openEntries, ho
 // メイン
 // ---------------------------------------------------------------------------
 async function main() {
-  const { year, month, closed, hours, open, holidays, out } = parseArgs();
+  const { year, month, closed, nextClosed, nextOpen, note, hours, open, holidays, out } = parseArgs();
 
   console.log(`📅 ${year}年${month}月のカレンダーを生成します`);
   console.log(`   休館日: ${closed.map(c => `${c.day}日(${c.reason})`).join(', ') || 'なし'}`);
+  console.log(`   翌月の休館日: ${nextClosed.map(entry => `${entry.day}日(${entry.label})`).join(', ') || 'なし'}`);
+  console.log(`   翌月の営業注記: ${nextOpen.map(entry => `${entry.day}日(${entry.label})`).join(', ') || 'なし'}`);
   console.log(`   短縮営業: ${hours.map(entry => `${entry.day}日(${entry.label})`).join(', ') || 'なし'}`);
   console.log(`   営業注記: ${open.map(entry => `${entry.day}日(${entry.label})`).join(', ') || 'なし'}`);
 
-  const html = buildCalendarHTML(year, month, closed, hours, open, holidays);
+  const html = buildCalendarHTML(year, month, closed, hours, open, holidays, nextClosed, nextOpen, note);
 
   const tmpHTML = resolve(projectRoot, `tools/.tmp_calendar_${year}${month}.html`);
   writeFileSync(tmpHTML, html);
