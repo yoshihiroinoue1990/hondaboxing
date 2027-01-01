@@ -1,0 +1,158 @@
+name: Honda preview (Cloudflare Pages)
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "PR number to preview"
+        required: true
+        type: string
+  # Bootstrap the two PRs already open before preview setup.
+  push:
+    branches: [infra/honda-pr-preview]
+
+permissions:
+  contents: read
+
+jobs:
+  resolve:
+    if: github.repository == 'yoshihiroinoue1990/hondaboxing'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      matrix: ${{ steps.prs.outputs.matrix }}
+    steps:
+      - name: Select same-repository, open pull requests
+        id: prs
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          EVENT_PR: ${{ github.event.pull_request.number }}
+          MANUAL_PR: ${{ inputs.pr_number }}
+        run: |
+          set -euo pipefail
+          prs=()
+          case "$EVENT" in
+            push) prs=(56 57) ;;
+            pull_request) prs=("$EVENT_PR") ;;
+            workflow_dispatch) prs=("$MANUAL_PR") ;;
+            *) exit 1 ;;
+          esac
+          for pr in "${prs[@]}"; do
+            [[ "$pr" =~ ^[0-9]+$ ]] || exit 1
+          done
+          matrix="$(
+            for pr in "${prs[@]}"; do
+              gh api "repos/$GITHUB_REPOSITORY/pulls/$pr"
+            done | jq -sc --arg repo "$GITHUB_REPOSITORY" '
+              [.[] | select(.state == "open" and .head.repo.full_name == $repo
+                and .head.ref != "infra/honda-pr-preview")
+                | {number: .number, sha: .head.sha}]'
+          )"
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
+  preview:
+    if: needs.resolve.outputs.matrix != '[]'
+    needs: resolve
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        pr: ${{ fromJSON(needs.resolve.outputs.matrix) }}
+    concurrency:
+      group: honda-preview-pr-${{ matrix.pr.number }}
+      cancel-in-progress: true
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Checkout exact PR commit
+        uses: actions/checkout@v5
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ matrix.pr.sha }}
+          path: source
+          persist-credentials: false
+
+      - name: Copy website assets only
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Never execute scripts or build code supplied by a PR.
+          source="$GITHUB_WORKSPACE/source"
+          site="$RUNNER_TEMP/honda-site"
+          mkdir -p "$site"
+          if find "$source" -type l -print -quit | grep -q .; then
+            echo "Symlinks are not allowed in the preview source"; exit 1
+          fi
+          cp -- "$source"/*.html "$source"/slideshow.js "$site/"
+          cp -a -- "$source"/css "$source"/js "$source"/img "$site/"
+          find "$site" -name .DS_Store -type f -delete
+          test -f "$site/index.html"
+          test -f "$site/yotei_kekka.html"
+          if find "$site" -type f -size +26214400c -print -quit | grep -q .; then
+            echo "An asset exceeds the Cloudflare Pages 25 MiB limit"; exit 1
+          fi
+          if [ "$(find "$site" -type f | wc -l)" -gt 20000 ]; then
+            echo "Too many static assets"; exit 1
+          fi
+          printf '%s\n' '/*' '  X-Robots-Tag: noindex, nofollow' '  Cache-Control: no-store' > "$site/_headers"
+          echo "Static preview files prepared for PR #${{ matrix.pr.number }}" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Preview deployment not enabled yet
+        if: vars.HONDA_PREVIEW_READY != 'true'
+        run: echo "Cloudflare project, Access policy, and credentials must be configured before deploying." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Setup Node.js
+        if: vars.HONDA_PREVIEW_READY == 'true'
+        uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      - name: Deploy only to a PR preview branch
+        if: vars.HONDA_PREVIEW_READY == 'true'
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.HONDA_PREVIEW_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.HONDA_PREVIEW_ACCOUNT_ID }}
+          PROJECT: ${{ vars.HONDA_PREVIEW_PROJECT }}
+          PR: ${{ matrix.pr.number }}
+          SHA: ${{ matrix.pr.sha }}
+        run: |
+          set -euo pipefail
+          test -n "$CLOUDFLARE_API_TOKEN"
+          test -n "$CLOUDFLARE_ACCOUNT_ID"
+          [[ "$PROJECT" =~ ^[a-z0-9-]+$ ]]
+          [[ "$PR" =~ ^[0-9]+$ ]]
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]]
+          npx --yes --package wrangler@4.171.0 wrangler pages deploy "$RUNNER_TEMP/honda-site" \
+            --project-name "$PROJECT" --branch "pr-$PR" --commit-hash "$SHA" --commit-dirty=true
+
+      - name: Link preview in PR
+        if: vars.HONDA_PREVIEW_READY == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PROJECT: ${{ vars.HONDA_PREVIEW_PROJECT }}
+          PR: ${{ matrix.pr.number }}
+          SHA: ${{ matrix.pr.sha }}
+        run: |
+          set -euo pipefail
+          url="https://pr-$PR.$PROJECT.pages.dev"
+          marker='<!-- honda-cloudflare-preview -->'
+          body="$(printf '%s\n\n%s\n\n%s\n' "$marker" "[プレビューを開く]($url)" "対象コミット: $SHA（XSERVERへの本番反映は行っていません）")"
+          id="$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR/comments" \
+            | jq -r --arg marker "$marker" '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith($marker))) | .id' | tail -n 1)"
+          if [ -n "$id" ]; then
+            gh api --method PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" -f body="$body" > /dev/null
+          else
+            gh api --method POST "repos/$GITHUB_REPOSITORY/issues/$PR/comments" -f body="$body" > /dev/null
+          fi
+          printf 'Preview: [%s](%s)\n' "$url" "$url" >> "$GITHUB_STEP_SUMMARY"
